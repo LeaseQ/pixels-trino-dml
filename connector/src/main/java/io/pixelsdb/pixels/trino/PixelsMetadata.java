@@ -330,7 +330,15 @@ public class PixelsMetadata implements ConnectorMetadata
                 file.setMinRowId(decoded.minRowId());
                 file.setMaxRowId(decoded.maxRowId());
                 long metadataUpdateStart = System.nanoTime();
-                metadataProxy.getMetadataService().updateFile(file);
+                if (!metadataProxy.getMetadataService().updateFile(file)) {
+                    throw new TrinoException(PixelsErrorCode.PIXELS_METADATA_ERROR,
+                            "Pixels INSERT failed to publish file metadata as REGULAR: " + fullPath);
+                }
+                File publishedFile = metadataProxy.getMetadataService().getFileById(fileId);
+                if (publishedFile == null || publishedFile.getType() != File.Type.REGULAR) {
+                    throw new TrinoException(PixelsErrorCode.PIXELS_METADATA_ERROR,
+                            "Pixels INSERT metadata did not become REGULAR: " + fullPath);
+                }
                 metadataUpdateNanos += System.nanoTime() - metadataUpdateStart;
                 // INSERT writes the ordered file directly. Publish its row-group
                 // visibility so normal scans and subsequent UPDATEs can resolve
