@@ -165,6 +165,43 @@ class PixelsUpdateExecutorTest
     }
 
     @Test
+    void usesStableRowIdsForTheSharedUpdateBatchPath()
+    {
+        PixelsColumnHandle id = column("id", BigintType.BIGINT, LONG, 0);
+        PixelsColumnHandle label = column("label", VarcharType.VARCHAR, STRING, 1);
+        Domain keys = Domain.multipleValues(BigintType.BIGINT, List.of(7L, 9L));
+        PixelsUpdateTableHandle update = new PixelsUpdateTableHandle(
+                tableHandle(List.of(id, label), TupleDomain.withColumnDomains(Map.of(id, keys))),
+                Map.of(label, new Constant("vip", VarcharType.VARCHAR)));
+        ResolvedTagIndex index = new ResolvedTagIndex();
+
+        PixelsUpdateExecutor.Result result = PixelsUpdateExecutor.executeWithMetrics(
+                update, List.of(id), index,
+                new PixelsUpdateExecutor.PrimaryKeyResolver()
+                {
+                    @Override
+                    public List<byte[]> resolveExisting(List<byte[]> primaryKeys)
+                    {
+                        return primaryKeys;
+                    }
+
+                    @Override
+                    public List<PixelsUpdateExecutor.ResolvedPrimaryKey> resolveExistingRows(
+                            List<byte[]> primaryKeys)
+                    {
+                        return List.of(
+                                new PixelsUpdateExecutor.ResolvedPrimaryKey(primaryKeys.get(0), 101L),
+                                new PixelsUpdateExecutor.ResolvedPrimaryKey(primaryKeys.get(1), 103L));
+                    }
+                });
+
+        assertEquals(2L, result.updatedRows());
+        assertEquals(1, index.resolvedBatchCount);
+        assertEquals(List.of(101L, 103L), index.rowIds);
+        assertEquals(0, index.sharedBatchCount);
+    }
+
+    @Test
     void handlesTheMaximumLongPrimaryKeyWithoutOverflowingTheRangeLoop()
     {
         PixelsColumnHandle id = column("id", BigintType.BIGINT, LONG, 0);
@@ -287,6 +324,34 @@ class PixelsUpdateExecutorTest
             primaryKeyCount = updates.stream()
                     .mapToLong(update -> update.primaryKeys().size())
                     .sum();
+        }
+    }
+
+    private static final class ResolvedTagIndex implements PixelsUpdateExecutor.TagIndex
+    {
+        private int resolvedBatchCount;
+        private int sharedBatchCount;
+        private List<Long> rowIds = List.of();
+
+        @Override
+        public void append(List<PixelsUpdateExecutor.TagUpdate> updates)
+        {
+            throw new AssertionError("legacy update path should not be used");
+        }
+
+        @Override
+        public void appendShared(List<PixelsUpdateExecutor.TagUpdate> updates)
+        {
+            sharedBatchCount++;
+        }
+
+        @Override
+        public void appendResolved(
+                List<PixelsUpdateExecutor.TagUpdate> updates,
+                List<PixelsUpdateExecutor.ResolvedPrimaryKey> rows)
+        {
+            resolvedBatchCount++;
+            rowIds = rows.stream().map(PixelsUpdateExecutor.ResolvedPrimaryKey::rowId).toList();
         }
     }
 }
