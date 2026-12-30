@@ -33,6 +33,7 @@ import io.airlift.log.Logger;
 import io.pixelsdb.pixels.common.exception.RetinaException;
 import io.pixelsdb.pixels.common.exception.MetadataException;
 import io.pixelsdb.pixels.common.exception.IndexException;
+import io.pixelsdb.pixels.common.index.UpdateBatchRowSetCodec;
 import io.pixelsdb.pixels.common.index.service.IndexService;
 import io.pixelsdb.pixels.common.index.service.IndexServiceProvider;
 import io.pixelsdb.pixels.common.metadata.MetadataService;
@@ -558,19 +559,20 @@ public class PixelsMetadata implements ConnectorMetadata
         return resolvePrimaryKeyResolution(tableHandle).columns();
     }
 
-    private static List<byte[]> resolvePrimaryKeyBatch(
+    private static List<PixelsUpdateExecutor.ResolvedPrimaryKey> resolvePrimaryKeyBatch(
             IndexService indexService,
             long tableId,
             long indexId,
             List<io.pixelsdb.pixels.index.IndexProto.IndexKey> lookupKeys)
     {
         try {
-            List<byte[]> existingKeys = new ArrayList<>(lookupKeys.size());
+            List<PixelsUpdateExecutor.ResolvedPrimaryKey> existingRows = new ArrayList<>(lookupKeys.size());
             for (io.pixelsdb.pixels.index.IndexProto.ResolvePrimaryEntry entry :
                     indexService.resolvePrimaryEntries(tableId, indexId, lookupKeys, true)) {
-                existingKeys.add(entry.getIndexKey().getKey().toByteArray());
+                existingRows.add(new PixelsUpdateExecutor.ResolvedPrimaryKey(
+                        entry.getIndexKey().getKey().toByteArray(), entry.getRowId()));
             }
-            return existingKeys;
+            return existingRows;
         }
         catch (IndexException e) {
             throw new TrinoException(PixelsErrorCode.PIXELS_INVERTED_INDEX_ERROR,
@@ -609,67 +611,89 @@ public class PixelsMetadata implements ConnectorMetadata
             final long[] requestBytes = {0L};
             final long[] requestBuildNanos = {0L};
             final String[] requestMode = {"shared"};
-            PixelsUpdateExecutor.PrimaryKeyResolver primaryKeyResolver = primaryKeys -> {
-                if (primaryKeys.isEmpty()) {
-                    return List.of();
-                }
-                List<byte[]> existingKeys = new ArrayList<>(primaryKeys.size());
-                List<List<io.pixelsdb.pixels.index.IndexProto.IndexKey>> batches = new ArrayList<>();
-                for (int offset = 0; offset < primaryKeys.size(); offset += PRIMARY_KEY_RESOLVE_BATCH_SIZE) {
-                    int end = Math.min(primaryKeys.size(), offset + PRIMARY_KEY_RESOLVE_BATCH_SIZE);
-                    List<io.pixelsdb.pixels.index.IndexProto.IndexKey> lookupKeys = new ArrayList<>(end - offset);
-                    for (int i = offset; i < end; i++) {
-                        lookupKeys.add(io.pixelsdb.pixels.index.IndexProto.IndexKey.newBuilder()
-                                .setTableId(resolvedTableId)
-                                .setIndexId(resolvedIndexId)
-                                .setKey(ByteString.copyFrom(primaryKeys.get(i)))
-                                .setTimestamp(transHandle.getTimestamp())
-                                .build());
-                    }
-                    batches.add(lookupKeys);
-                }
-                int workerCount = Math.min(PRIMARY_KEY_RESOLVE_PARALLELISM, batches.size());
-                if (workerCount == 1) {
-                    for (List<io.pixelsdb.pixels.index.IndexProto.IndexKey> batch : batches) {
-                        existingKeys.addAll(resolvePrimaryKeyBatch(
-                                indexService, resolvedTableId, resolvedIndexId, batch));
-                    }
-                }
-                else {
-                    ExecutorService executor = Executors.newFixedThreadPool(workerCount);
-                    try {
-                        // Keep the futures in input order so the resolver's contract remains stable,
-                        // while allowing the independent snapshot lookups to overlap on the wire.
-                        List<Future<List<byte[]>>> futures = new ArrayList<>(batches.size());
-                        for (List<io.pixelsdb.pixels.index.IndexProto.IndexKey> batch : batches) {
-                            futures.add(executor.submit(() -> resolvePrimaryKeyBatch(
-                                    indexService, resolvedTableId, resolvedIndexId, batch)));
+            PixelsUpdateExecutor.PrimaryKeyResolver primaryKeyResolver =
+                    new PixelsUpdateExecutor.PrimaryKeyResolver()
+                    {
+                        @Override
+                        public List<byte[]> resolveExisting(List<byte[]> primaryKeys)
+                        {
+                            List<PixelsUpdateExecutor.ResolvedPrimaryKey> rows = resolveExistingRows(primaryKeys);
+                            List<byte[]> existingKeys = new ArrayList<>(rows.size());
+                            for (PixelsUpdateExecutor.ResolvedPrimaryKey row : rows)
+                            {
+                                existingKeys.add(row.primaryKey());
+                            }
+                            return existingKeys;
                         }
-                        for (Future<List<byte[]>> future : futures) {
-                            try {
-                                existingKeys.addAll(future.get());
+
+                        @Override
+                        public List<PixelsUpdateExecutor.ResolvedPrimaryKey> resolveExistingRows(
+                                List<byte[]> primaryKeys)
+                        {
+                            if (primaryKeys.isEmpty()) {
+                                return List.of();
                             }
-                            catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                throw new TrinoException(PixelsErrorCode.PIXELS_INVERTED_INDEX_ERROR,
-                                        "interrupted while resolving existing Pixels UPDATE primary keys", e);
-                            }
-                            catch (ExecutionException e) {
-                                Throwable cause = e.getCause();
-                                if (cause instanceof TrinoException trinoException) {
-                                    throw trinoException;
+                            List<PixelsUpdateExecutor.ResolvedPrimaryKey> existingRows =
+                                    new ArrayList<>(primaryKeys.size());
+                            List<List<io.pixelsdb.pixels.index.IndexProto.IndexKey>> batches = new ArrayList<>();
+                            for (int offset = 0; offset < primaryKeys.size(); offset += PRIMARY_KEY_RESOLVE_BATCH_SIZE) {
+                                int end = Math.min(primaryKeys.size(), offset + PRIMARY_KEY_RESOLVE_BATCH_SIZE);
+                                List<io.pixelsdb.pixels.index.IndexProto.IndexKey> lookupKeys =
+                                        new ArrayList<>(end - offset);
+                                for (int i = offset; i < end; i++) {
+                                    lookupKeys.add(io.pixelsdb.pixels.index.IndexProto.IndexKey.newBuilder()
+                                            .setTableId(resolvedTableId)
+                                            .setIndexId(resolvedIndexId)
+                                            .setKey(ByteString.copyFrom(primaryKeys.get(i)))
+                                            .setTimestamp(transHandle.getTimestamp())
+                                            .build());
                                 }
-                                throw new TrinoException(PixelsErrorCode.PIXELS_INVERTED_INDEX_ERROR,
-                                        "failed to resolve existing Pixels UPDATE primary keys", cause);
+                                batches.add(lookupKeys);
                             }
+                            int workerCount = Math.min(PRIMARY_KEY_RESOLVE_PARALLELISM, batches.size());
+                            if (workerCount == 1) {
+                                for (List<io.pixelsdb.pixels.index.IndexProto.IndexKey> batch : batches) {
+                                    existingRows.addAll(resolvePrimaryKeyBatch(
+                                            indexService, resolvedTableId, resolvedIndexId, batch));
+                                }
+                            }
+                            else {
+                                ExecutorService executor = Executors.newFixedThreadPool(workerCount);
+                                try {
+                                    // Keep futures in input order so rowSet order remains stable while
+                                    // independent snapshot lookups overlap on the wire.
+                                    List<Future<List<PixelsUpdateExecutor.ResolvedPrimaryKey>>> futures =
+                                            new ArrayList<>(batches.size());
+                                    for (List<io.pixelsdb.pixels.index.IndexProto.IndexKey> batch : batches) {
+                                        futures.add(executor.submit(() -> resolvePrimaryKeyBatch(
+                                                indexService, resolvedTableId, resolvedIndexId, batch)));
+                                    }
+                                    for (Future<List<PixelsUpdateExecutor.ResolvedPrimaryKey>> future : futures) {
+                                        try {
+                                            existingRows.addAll(future.get());
+                                        }
+                                        catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                            throw new TrinoException(PixelsErrorCode.PIXELS_INVERTED_INDEX_ERROR,
+                                                    "interrupted while resolving existing Pixels UPDATE primary keys", e);
+                                        }
+                                        catch (ExecutionException e) {
+                                            Throwable cause = e.getCause();
+                                            if (cause instanceof TrinoException trinoException) {
+                                                throw trinoException;
+                                            }
+                                            throw new TrinoException(PixelsErrorCode.PIXELS_INVERTED_INDEX_ERROR,
+                                                    "failed to resolve existing Pixels UPDATE primary keys", cause);
+                                        }
+                                    }
+                                }
+                                finally {
+                                    executor.shutdownNow();
+                                }
+                            }
+                            return existingRows;
                         }
-                    }
-                    finally {
-                        executor.shutdownNow();
-                    }
-                }
-                return existingKeys;
-            };
+                    };
             PixelsUpdateExecutor.Result result = PixelsUpdateExecutor.executeWithMetrics(
                     updateHandle, resolvedPrimaryKeyColumns, new PixelsUpdateExecutor.TagIndex()
                     {
@@ -729,6 +753,59 @@ public class PixelsMetadata implements ConnectorMetadata
                             catch (IndexException e) {
                                 throw new TrinoException(PixelsErrorCode.PIXELS_INVERTED_INDEX_ERROR,
                                         "failed to append shared Pixels UPDATE tag index through IndexServer", e);
+                            }
+                        }
+
+                        @Override
+                        public void appendResolved(
+                                List<PixelsUpdateExecutor.TagUpdate> updates,
+                                List<PixelsUpdateExecutor.ResolvedPrimaryKey> rows)
+                        {
+                            if (updates.isEmpty() || rows.isEmpty())
+                            {
+                                return;
+                            }
+                            long requestStart = System.nanoTime();
+                            try
+                            {
+                                // The row set is independent of input-key order. Sorting here makes
+                                // the canonical DELTA_VARINT representation available for sparse
+                                // exact-key predicates as well as contiguous ranges.
+                                List<Long> rowIds = rows.stream()
+                                        .map(PixelsUpdateExecutor.ResolvedPrimaryKey::rowId)
+                                        .sorted()
+                                        .toList();
+                                long batchId = transHandle.getTransId();
+                                io.pixelsdb.pixels.index.IndexProto.RowSet rowSet =
+                                        UpdateBatchRowSetCodec.encode(batchId, rowIds);
+                                io.pixelsdb.pixels.index.IndexProto.UpdateBatch.Builder batch =
+                                        io.pixelsdb.pixels.index.IndexProto.UpdateBatch.newBuilder()
+                                                .setTableId(resolvedTableId)
+                                                .setIndexId(resolvedIndexId)
+                                                .setBatchId(batchId)
+                                                .setTransactionTimestamp(transHandle.getTimestamp())
+                                                .setRowSet(rowSet);
+                                for (PixelsUpdateExecutor.TagUpdate update : updates)
+                                {
+                                    batch.addValues(io.pixelsdb.pixels.index.IndexProto.UpdateBatchValue.newBuilder()
+                                            .setColumnName(update.columnName())
+                                            .setTag(ByteString.copyFrom(update.tag()))
+                                            .build());
+                                }
+                                io.pixelsdb.pixels.index.IndexProto.UpdateBatch updateBatch = batch.build();
+                                requestBytes[0] += updateBatch.getSerializedSize();
+                                requestBuildNanos[0] += System.nanoTime() - requestStart;
+                                long rpcStart = System.nanoTime();
+                                rpcCount[0]++;
+                                indexService.appendUpdateBatches(
+                                        resolvedTableId, resolvedIndexId, List.of(updateBatch));
+                                rpcNanos[0] += System.nanoTime() - rpcStart;
+                                requestMode[0] = "update_batch";
+                            }
+                            catch (IndexException | IllegalArgumentException e)
+                            {
+                                throw new TrinoException(PixelsErrorCode.PIXELS_INVERTED_INDEX_ERROR,
+                                        "failed to append shared Pixels UPDATE batch through IndexServer", e);
                             }
                         }
 

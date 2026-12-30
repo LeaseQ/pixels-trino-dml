@@ -46,15 +46,39 @@ final class PixelsUpdateExecutor
         {
             append(updates);
         }
+
+        /**
+         * Persist one shared row set plus all changed column values. The
+         * default preserves old test doubles and rolling deployments; the V2
+         * UPDATE path overrides it when stable rowIds are available.
+         */
+        default void appendResolved(List<TagUpdate> updates, List<ResolvedPrimaryKey> rows)
+        {
+            appendShared(updates);
+        }
     }
 
     interface PrimaryKeyResolver
     {
         /** Return only keys that exist in the primary index at the statement snapshot. */
         List<byte[]> resolveExisting(List<byte[]> primaryKeys);
+
+        /** Return existing keys together with their stable rowIds when available. */
+        default List<ResolvedPrimaryKey> resolveExistingRows(List<byte[]> primaryKeys)
+        {
+            List<byte[]> existing = resolveExisting(primaryKeys);
+            List<ResolvedPrimaryKey> resolved = new ArrayList<>(existing.size());
+            for (byte[] primaryKey : existing)
+            {
+                resolved.add(new ResolvedPrimaryKey(primaryKey, -1L));
+            }
+            return resolved;
+        }
     }
 
     record TagUpdate(String columnName, byte[] tag, List<byte[]> primaryKeys) {}
+
+    record ResolvedPrimaryKey(byte[] primaryKey, long rowId) {}
 
     record Result(long updatedRows, long encodingNanos, long primaryKeyResolveNanos) {}
 
@@ -103,7 +127,12 @@ final class PixelsUpdateExecutor
         List<byte[]> primaryKeys = encodePrimaryKeys(primaryKeyColumns, domains);
         long encodedNanos = System.nanoTime() - encodingStart;
         long resolveStart = System.nanoTime();
-        primaryKeys = primaryKeyResolver.resolveExisting(primaryKeys);
+        List<ResolvedPrimaryKey> resolvedPrimaryKeys = primaryKeyResolver.resolveExistingRows(primaryKeys);
+        primaryKeys = new ArrayList<>(resolvedPrimaryKeys.size());
+        for (ResolvedPrimaryKey resolved : resolvedPrimaryKeys)
+        {
+            primaryKeys.add(resolved.primaryKey());
+        }
         long primaryKeyResolveNanos = System.nanoTime() - resolveStart;
 
         List<TagUpdate> tagUpdates = new ArrayList<>(update.getAssignments().size());
@@ -118,7 +147,16 @@ final class PixelsUpdateExecutor
             byte[] tag = encodeAssignment(column, assignment.getValue());
             tagUpdates.add(new TagUpdate(columnName, tag, primaryKeys));
         }
-        tagIndex.appendShared(tagUpdates);
+        boolean hasStableRowIds = !resolvedPrimaryKeys.isEmpty() &&
+                resolvedPrimaryKeys.stream().allMatch(row -> row.rowId() >= 0);
+        if (hasStableRowIds)
+        {
+            tagIndex.appendResolved(tagUpdates, resolvedPrimaryKeys);
+        }
+        else
+        {
+            tagIndex.appendShared(tagUpdates);
+        }
         return new Result(primaryKeys.size(), encodedNanos, primaryKeyResolveNanos);
     }
 
