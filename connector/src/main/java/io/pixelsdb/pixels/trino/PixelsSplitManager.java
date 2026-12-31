@@ -1126,6 +1126,10 @@ public class PixelsSplitManager implements ConnectorSplitManager
                 splitSize = bestSplitPattern.getSplitSize();
             }
             logger.debug("using split size: " + splitSize);
+            // The layout-level split metadata describes the files that existed when the
+            // layout was created.  A later COMPACT may publish a file with a different
+            // row-group count.  Keep the layout value only as a fallback; compact-path
+            // splits below resolve the count from each actual file metadata record.
             int rowGroupNum = splits.getNumRowGroupInFile();
 
             // get compact paths
@@ -1254,8 +1258,9 @@ public class PixelsSplitManager implements ConnectorSplitManager
                                         compactPaths, metadataProxy.getMetadataService());
                                 for (String path : compactFilePaths)
                                 {
+                                    int compactRowGroupNum = getRowGroupCount(path, rowGroupNum, orderedRowGroupCounts);
                                     curFileRGIdx = 0;
-                                    while (curFileRGIdx < rowGroupNum)
+                                    while (curFileRGIdx < compactRowGroupNum)
                                     {
                                         String node = fileToNodeMap.get(path);
                                         List<HostAddress> compactAddresses;
@@ -1356,8 +1361,9 @@ public class PixelsSplitManager implements ConnectorSplitManager
                         int curFileRGIdx;
                         for (String path : compactFilePaths)
                         {
+                            int compactRowGroupNum = getRowGroupCount(path, rowGroupNum, orderedRowGroupCounts);
                             curFileRGIdx = 0;
-                            while (curFileRGIdx < rowGroupNum)
+                            while (curFileRGIdx < compactRowGroupNum)
                             {
                                 List<HostAddress> compactAddresses = toHostAddresses(storage.getLocations(path));
 
@@ -1400,6 +1406,21 @@ public class PixelsSplitManager implements ConnectorSplitManager
             rowGroupLengths.add(cached);
         }
         return rowGroupLengths;
+    }
+
+    private int getRowGroupCount(String path, int fallback, Map<String, Integer> cache)
+            throws MetadataException
+    {
+        Integer cached = cache.get(path);
+        if (cached != null)
+        {
+            return cached;
+        }
+        long fileId = metadataProxy.getMetadataService().getFileId(path);
+        File file = metadataProxy.getMetadataService().getFileById(fileId);
+        int rowGroupCount = file == null ? fallback : Math.max(1, file.getNumRowGroup());
+        cache.put(path, rowGroupCount);
+        return rowGroupCount;
     }
 
     private boolean isTagPointLookupCandidate(PixelsTableHandle tableHandle)
